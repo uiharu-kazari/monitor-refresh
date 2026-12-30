@@ -57,8 +57,9 @@ osascript -e 'tell application "System Events" to make new login item at end wit
 
 Click the display-with-refresh-arrow icon in the menu bar:
 
-- **Power Cycle "\<monitor\>"** — one entry per connected monitor. Sends DDC off, waits 6 seconds, sends DDC on. The monitor blanks briefly and comes back with its controller reset. This is the main fix.
+- **Power Cycle "\<monitor\>"** — one entry per connected monitor. Sends DDC off, waits 6 seconds, sends DDC on. The monitor blanks briefly and comes back with its controller reset. This is the main fix. If the monitor doesn't accept the command (DDC unreachable), you get an alert instead of a silent no-op, and nothing is sent.
 - **Sleep & Wake All Displays** — forces every display through a sleep/wake handshake (a gentler alternative worth trying for other kinds of display glitches).
+- **Hide from Menu** — tick a monitor to remove its Power Cycle entry (remembered across launches). Useful for your main display, or for a monitor that misbehaves when it receives DDC power commands.
 - The icon turns into an hourglass while a fix is running.
 
 The display list is rebuilt every time the menu opens, so newly connected monitors appear automatically.
@@ -79,6 +80,8 @@ $APP --list                  # list connected monitor names
 $APP --power-cycle "LINK"    # DDC power-cycle that monitor
 ```
 
+`--power-cycle` exits with status `2` if the monitor didn't accept the power-off command (nothing was changed), or `3` if it turned off but didn't accept power-on.
+
 [`scripts/monitor-refresh.sh`](scripts/monitor-refresh.sh) wraps this with a shorter syntax and adds `--hard` (sleep/wake all displays):
 
 ```sh
@@ -89,16 +92,19 @@ $APP --power-cycle "LINK"    # DDC power-cycle that monitor
 
 ## How it works
 
-- Displays are discovered by walking the IORegistry: each display's framebuffer node (which carries the product name) is paired with its `DCPAVServiceProxy` DDC endpoint.
+- Displays are discovered by walking the IORegistry: each display's framebuffer node (which carries the product name) is paired with its `DCPAVServiceProxy` DDC endpoint and, on DisplayPort links, its `DCPDPDeviceProxy` DPCD endpoint.
 - The power-cycle is a DDC/CI *Set VCP Feature* write of `powerMode` (VCP `0xD6`) — value 4 (off), then 1 (on) — sent over I2C via the private `IOAVService` API. This is the same approach proven by [m1ddc](https://github.com/waydabber/m1ddc) and [MonitorControl](https://github.com/MonitorControl/MonitorControl).
-- DDC through DP→HDMI converters and docks is flaky, so every DDC write is retried up to 5 times.
-- The whole app is ~250 lines of Swift (`Sources/main.swift`), compiled directly with `swiftc` — no Xcode project, no dependencies, menu-bar only (no Dock icon).
+- If DDC/CI power-off fails (for example on a USB-C/DisplayPort hub or when DDC address `0x37` is stuck), it falls back to DisplayPort DPCD `SET_POWER` (`0x00600`) via `IODPDeviceWriteDPCD` — `0x02` (D3 power down), wait 6 seconds, `0x01` (D0 on).
+- DDC through DP→HDMI converters and docks is flaky, so every write is retried up to 5 times.
+- The whole app is ~380 lines of Swift (`Sources/main.swift`), compiled directly with `swiftc` — no Xcode project, no dependencies, menu-bar only (no Dock icon).
 
 ## Troubleshooting
 
 - **"Unsupported system"** — the native DDC path requires Apple Silicon. On Intel Macs, use a DDC tool like [ddcctl](https://github.com/kfix/ddcctl) instead.
 - **Power cycle does nothing** — your monitor may not implement VCP `0xD6`. Some monitors only blank the backlight instead of truly cutting power; for those, the physical power button or an inline USB-C power switch remains the fallback.
 - **Monitor connected through a hub/adapter** — DDC usually still passes through (the original problem monitor sits behind a DP→HDMI converter and works fine), but if all commands fail, try a direct connection.
+- **"Couldn't reach … over DDC"** — the DDC channel to that monitor stopped responding (both reads and writes fail). This can happen even on a setup where power-cycling used to work: the monitor's DDC controller or the cable adapter can get stuck. Check that DDC/CI is enabled in the monitor's on-screen menu; otherwise unplugging the monitor's power or reconnecting its video cable once usually restores DDC. Re-syncing the signal from the Mac side (changing resolution, display sleep, software disconnect) does not reset the monitor and won't bring DDC back.
+- **A monitor freezes or loses signal after a power cycle** — some monitors handle DDC power commands badly (we've seen an LG Ultra HD lose signal and stop responding to its buttons until unplugged). Use **Hide from Menu** to take it off the list.
 
 ## License
 

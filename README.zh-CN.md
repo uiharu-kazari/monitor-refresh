@@ -57,8 +57,9 @@ osascript -e 'tell application "System Events" to make new login item at end wit
 
 点击菜单栏中"带刷新箭头的显示器"图标：
 
-- **Power Cycle "\<显示器名\>"** — 每台已连接的显示器各有一项。发送 DDC 关机指令，等待 6 秒后再发送开机指令。显示器会短暂黑屏，随后带着复位后的控制器恢复画面。这是主要的修复手段。
+- **Power Cycle "\<显示器名\>"** — 每台已连接的显示器各有一项。发送 DDC 关机指令，等待 6 秒后再发送开机指令。显示器会短暂黑屏，随后带着复位后的控制器恢复画面。这是主要的修复手段。如果显示器不接受指令（DDC 不通），会弹窗提示，而不是毫无反应，并且不会发送任何指令。
 - **Sleep & Wake All Displays（休眠并唤醒所有显示器）** — 强制所有显示器经历一次休眠/唤醒握手（更温和，适合应对其他类型的显示故障）。
+- **Hide from Menu（在菜单中隐藏）** — 勾选某台显示器即可将其从电源循环列表中移除（重启后依然记住）。适合主显示器，或收到 DDC 电源指令后会出问题的显示器。
 - 修复执行期间，图标会变成沙漏。
 
 每次打开菜单都会重新枚举显示器，新接入的显示器会自动出现。
@@ -79,6 +80,8 @@ $APP --list                  # 列出已连接的显示器名称
 $APP --power-cycle "LINK"    # 对该显示器执行 DDC 电源循环
 ```
 
+若显示器不接受关机指令（未做任何改动），`--power-cycle` 以状态码 `2` 退出；若已关机但不接受开机指令，则以 `3` 退出。
+
 [`scripts/monitor-refresh.sh`](scripts/monitor-refresh.sh) 对其做了更简短的封装，并额外提供 `--hard`（休眠并唤醒所有显示器）：
 
 ```sh
@@ -89,16 +92,19 @@ $APP --power-cycle "LINK"    # 对该显示器执行 DDC 电源循环
 
 ## 工作原理
 
-- 通过遍历 IORegistry 发现显示器：每台显示器的帧缓冲节点（携带产品名称）与其 `DCPAVServiceProxy` DDC 端点配对。
+- 通过遍历 IORegistry 发现显示器：每台显示器的帧缓冲节点（携带产品名称）与其 `DCPAVServiceProxy` DDC 端点配对，在 DisplayPort 连接上还会配对 `DCPDPDeviceProxy` DPCD 端点。
 - 电源循环是一次 DDC/CI 的 *Set VCP Feature* 写入：`powerMode`（VCP `0xD6`）先写值 4（关机）、再写值 1（开机），经由私有 `IOAVService` API 走 I2C 发送。该方案已被 [m1ddc](https://github.com/waydabber/m1ddc) 和 [MonitorControl](https://github.com/MonitorControl/MonitorControl) 验证。
-- 经过 DP→HDMI 转换器或扩展坞时 DDC 信号不稳定，因此每次 DDC 写入最多自动重试 5 次。
-- 整个应用仅约 250 行 Swift（`Sources/main.swift`），直接用 `swiftc` 编译——无 Xcode 工程、无第三方依赖、仅驻留菜单栏（无 Dock 图标）。
+- 若 DDC/CI 关机指令失败（例如经过 USB-C/DisplayPort 扩展坞，或 DDC 地址 `0x37` 卡死），会自动回退到 DisplayPort DPCD `SET_POWER`（`0x00600`），通过 `IODPDeviceWriteDPCD` 先写 `0x02`（D3 关机）、等待 6 秒、再写 `0x01`（D0 开机）。
+- 经过 DP→HDMI 转换器或扩展坞时信号不稳定，因此每次写入最多自动重试 5 次。
+- 整个应用仅约 380 行 Swift（`Sources/main.swift`），直接用 `swiftc` 编译——无 Xcode 工程、无第三方依赖、仅驻留菜单栏（无 Dock 图标）。
 
 ## 常见问题
 
 - **提示 "Unsupported system"** — 原生 DDC 通道需要 Apple Silicon。Intel Mac 请改用 [ddcctl](https://github.com/kfix/ddcctl) 等 DDC 工具。
 - **电源循环没有效果** — 你的显示器可能未实现 VCP `0xD6`。部分显示器的"关机"只是关闭背光而非真正断电，这种情况下仍需使用物理电源键，或在供电线上加一个带开关的 USB-C 转接头作为替代方案。
 - **显示器经过扩展坞/转换器连接** — DDC 通常仍可透传（本项目最初的问题显示器就接在 DP→HDMI 转换器后面，工作正常），但如果所有指令都失败，请尝试直连。
+- **提示"无法通过 DDC 连接 …"** — 与该显示器之间的 DDC 通道已无响应（读写均失败）。即使之前电源循环一直有效，也可能出现这种情况：显示器的 DDC 控制器或线缆转接器卡住了。请确认显示器菜单中已开启 DDC/CI；否则拔插一次显示器电源或重新连接视频线，通常即可恢复 DDC。从 Mac 一侧重新同步信号（改分辨率、显示器休眠、软件断开重连）不会让显示器复位，也无法恢复 DDC。
+- **电源循环后显示器卡死或无信号** — 部分显示器处理 DDC 电源指令有问题（我们遇到过 LG Ultra HD 无信号、按键无响应，必须拔电源才能恢复）。可用 **在菜单中隐藏** 将其从列表中移除。
 
 ## 许可证
 

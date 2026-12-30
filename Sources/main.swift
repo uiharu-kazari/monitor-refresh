@@ -29,25 +29,32 @@ enum L {
 final class ExternalDisplay {
     let name: String
     let avService: CFTypeRef
-    init(name: String, avService: CFTypeRef) {
+    var dpDevice: CFTypeRef?
+    init(name: String, avService: CFTypeRef, dpDevice: CFTypeRef? = nil) {
         self.name = name
         self.avService = avService
+        self.dpDevice = dpDevice
     }
 }
 
 enum NativeDDC {
     private typealias CreateFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
     private typealias WriteFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+    private typealias DPWriteFn = @convention(c) (CFTypeRef, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
 
     private static let createFn: CreateFn? = loadSymbol("IOAVServiceCreateWithService")
     private static let writeFn: WriteFn? = loadSymbol("IOAVServiceWriteI2C")
+    private static let dpCreateFn: CreateFn? = loadSymbol("IODPDeviceCreateWithService")
+    private static let dpWriteFn: DPWriteFn? = loadSymbol("IODPDeviceWriteDPCD")
 
     private static func loadSymbol<T>(_ name: String) -> T? {
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2) /* RTLD_DEFAULT */, name) else { return nil }
         return unsafeBitCast(sym, to: T.self)
     }
 
-    static var available: Bool { createFn != nil && writeFn != nil }
+    static var available: Bool {
+        (createFn != nil && writeFn != nil) || (dpCreateFn != nil && dpWriteFn != nil)
+    }
 
     static func externalDisplays() -> [ExternalDisplay] {
         guard let createFn else { return [] }
@@ -57,6 +64,8 @@ enum NativeDDC {
                                        IOOptionBits(kIORegistryIterateRecursively),
                                        &iterator) == KERN_SUCCESS else { return [] }
         var lastProductName: String?
+        var lastDPDevice: CFTypeRef?
+        var lastDisplayIndex: Int?
         while true {
             let entry = IOIteratorNext(iterator)
             if entry == 0 { break }
@@ -66,7 +75,22 @@ enum NativeDDC {
             let className = String(cString: classNameC)
 
             if className == "IOMobileFramebufferShim" || className == "AppleCLCD2" {
-                if let name = productName(of: entry) { lastProductName = name }
+                if let name = productName(of: entry) {
+                    lastProductName = name
+                    lastDPDevice = nil
+                    lastDisplayIndex = nil
+                }
+                continue
+            }
+            if className == "DCPDPDeviceProxy" {
+                let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString,
+                                                               kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String
+                if location == "External",
+                   let dp = dpCreateFn?(kCFAllocatorDefault, entry)?.takeRetainedValue() {
+                    lastDPDevice = dp
+                    if let idx = lastDisplayIndex { result[idx].dpDevice = dp }
+                }
                 continue
             }
             guard className == "DCPAVServiceProxy" else { continue }
@@ -78,7 +102,8 @@ enum NativeDDC {
             var name = lastProductName ?? "External Display"
             let clashes = result.filter { $0.name == name || $0.name.hasPrefix(name + " (") }.count
             if clashes > 0 { name += " (\(clashes + 1))" }
-            result.append(ExternalDisplay(name: name, avService: avService))
+            result.append(ExternalDisplay(name: name, avService: avService, dpDevice: lastDPDevice))
+            lastDisplayIndex = result.count - 1
         }
         IOObjectRelease(iterator)
         return result
@@ -112,12 +137,48 @@ enum NativeDDC {
         return false
     }
 
+    // DisplayPort DPCD SET_POWER (0x00600): 0x01 = D0 (on), 0x02 = D3 (power down).
+    // Used as a fallback when DDC/CI (I2C 0x37) is unreachable on a DisplayPort link.
+    static func setDPCDPower(_ dpDevice: CFTypeRef, state: UInt8) -> Bool {
+        guard let dpWriteFn else { return false }
+        for _ in 1...5 {
+            var value = state
+            if dpWriteFn(dpDevice, 0x00600, &value, 1) == KERN_SUCCESS {
+                return true
+            }
+            usleep(500_000)
+        }
+        return false
+    }
+
+    enum PowerCycleResult { case ok, offFailed, onFailed }
+
     // Power cycle = DDC powerMode (VCP 0xD6) off, wait, on — the software equivalent of
-    // pressing the monitor's power button. Blocking — call off the main thread.
-    static func powerCycle(_ display: ExternalDisplay) {
-        _ = setVCP(display.avService, code: 0xD6, value: 4)
-        sleep(6)
-        _ = setVCP(display.avService, code: 0xD6, value: 1)
+    // pressing the monitor's power button. If DDC/CI power-off fails (e.g. 0xe0114000), fall
+    // back to DisplayPort DPCD SET_POWER (0x00600: 0x02 off, wait, 0x01 on) when available.
+    // Blocking — call off the main thread.
+    static func powerCycle(_ display: ExternalDisplay) -> PowerCycleResult {
+        if setVCP(display.avService, code: 0xD6, value: 4) {
+            sleep(6)
+            return setVCP(display.avService, code: 0xD6, value: 1) ? .ok : .onFailed
+        }
+        if let dpDevice = display.dpDevice, setDPCDPower(dpDevice, state: 0x02) {
+            sleep(6)
+            return setDPCDPower(dpDevice, state: 0x01) ? .ok : .onFailed
+        }
+        return .offFailed
+    }
+}
+
+// MARK: - Preferences
+
+enum Prefs {
+    // Displays the user chose to hide from the Power Cycle list (by display name) — e.g. a
+    // monitor that misbehaves when it receives DDC power commands.
+    private static let hiddenKey = "HiddenDisplays"
+    static var hiddenDisplays: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? []) }
+        set { UserDefaults.standard.set(newValue.sorted(), forKey: hiddenKey) }
     }
 }
 
@@ -133,9 +194,17 @@ if cliArgs.count > 1 {
             FileHandle.standardError.write("display \"\(cliArgs[2])\" not found — try --list\n".data(using: .utf8)!)
             exit(1)
         }
-        print("DDC power-cycling \"\(display.name)\" (off 6s, then on)...")
-        NativeDDC.powerCycle(display)
-        print("Done.")
+        print("Power-cycling \"\(display.name)\" (off 6s, then on)...")
+        switch NativeDDC.powerCycle(display) {
+        case .ok:
+            print("Done.")
+        case .offFailed:
+            FileHandle.standardError.write("error: \"\(display.name)\" did not accept DDC or DPCD power-off commands; nothing was changed\n".data(using: .utf8)!)
+            exit(2)
+        case .onFailed:
+            FileHandle.standardError.write("error: \"\(display.name)\" was turned off but did not accept the power-on command — press its power button\n".data(using: .utf8)!)
+            exit(3)
+        }
     default:
         print("usage: MonitorRefresh [--list | --power-cycle <display name>]")
     }
@@ -189,12 +258,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: L.t("Working…", "处理中…"), action: nil, keyEquivalent: "")
             menu.addItem(.separator())
         }
-        displays = NativeDDC.externalDisplays()
-        if displays.isEmpty {
+        let allDisplays = NativeDDC.externalDisplays()
+        let hidden = Prefs.hiddenDisplays
+        displays = allDisplays.filter { !hidden.contains($0.name) }
+        if allDisplays.isEmpty {
             let hint = NativeDDC.available
                 ? L.t("No external displays found", "未找到外接显示器")
                 : L.t("Unsupported system (Apple Silicon required)", "系统不支持（需要 Apple Silicon）")
             menu.addItem(withTitle: hint, action: nil, keyEquivalent: "")
+        } else if displays.isEmpty {
+            menu.addItem(withTitle: L.t("All displays are hidden", "所有显示器均已隐藏"), action: nil, keyEquivalent: "")
         }
         for (index, display) in displays.enumerated() {
             let item = NSMenuItem(title: L.t("Power Cycle “\(display.name)”", "电源循环 “\(display.name)”"),
@@ -211,6 +284,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sleepItem.isEnabled = !running
         menu.addItem(sleepItem)
         menu.addItem(.separator())
+
+        // "Hide from Menu" submenu: one checkable entry per connected display (plus any hidden
+        // display that is currently disconnected, so it can still be un-hidden).
+        let hideMenu = NSMenu()
+        let names = allDisplays.map(\.name) + hidden.subtracting(allDisplays.map(\.name)).sorted()
+        for name in names {
+            let item = NSMenuItem(title: name, action: #selector(toggleHidden(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = name
+            item.state = hidden.contains(name) ? .on : .off
+            hideMenu.addItem(item)
+        }
+        if names.isEmpty {
+            hideMenu.addItem(withTitle: L.t("No external displays found", "未找到外接显示器"), action: nil, keyEquivalent: "")
+        }
+        let hideItem = NSMenuItem(title: L.t("Hide from Menu", "在菜单中隐藏"), action: nil, keyEquivalent: "")
+        hideItem.submenu = hideMenu
+        menu.addItem(hideItem)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: L.t("Quit Monitor Refresh", "退出 Monitor Refresh"),
                               action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
@@ -218,9 +310,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func powerCycle(_ sender: NSMenuItem) {
-        guard displays.indices.contains(sender.tag) else { return }
+        guard !running, displays.indices.contains(sender.tag) else { return }
         let display = displays[sender.tag]
-        runInBackground { NativeDDC.powerCycle(display) }
+        setBusy(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = NativeDDC.powerCycle(display)
+            DispatchQueue.main.async {
+                self.setBusy(false)
+                if result != .ok { self.showFailure(result, displayName: display.name) }
+            }
+        }
+    }
+
+    @objc func toggleHidden(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        var hidden = Prefs.hiddenDisplays
+        if hidden.contains(name) { hidden.remove(name) } else { hidden.insert(name) }
+        Prefs.hiddenDisplays = hidden
+    }
+
+    func showFailure(_ result: NativeDDC.PowerCycleResult, displayName: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        switch result {
+        case .offFailed:
+            alert.messageText = L.t("Couldn't reach “\(displayName)” over DDC or DPCD",
+                                    "无法通过 DDC 或 DPCD 连接 “\(displayName)”")
+            alert.informativeText = L.t(
+                "The monitor didn't accept the power-off command, so nothing was changed. Its DDC/CI may be turned off in the monitor's on-screen menu, or the cable / adapter has stopped passing power commands. Unplugging the monitor's power or reconnecting its video cable usually restores it.",
+                "显示器没有接受关机指令，因此未做任何改动。可能是显示器菜单中关闭了 DDC/CI，或线缆 / 转接器已无法传递电源控制信号。通常拔插一次显示器电源或重新连接视频线即可恢复。")
+        case .onFailed:
+            alert.messageText = L.t("“\(displayName)” didn't turn back on",
+                                    "“\(displayName)” 未能重新开启")
+            alert.informativeText = L.t(
+                "The monitor accepted the power-off command but not the power-on command. Press its power button to turn it back on.",
+                "显示器接受了关机指令，但没有接受开机指令。请按下显示器的电源键将其重新开启。")
+        case .ok:
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc func sleepAll() {
@@ -233,15 +362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self.setBusy(false) }
         }
         do { try process.run() } catch { setBusy(false) }
-    }
-
-    func runInBackground(_ work: @escaping () -> Void) {
-        guard !running else { return }
-        setBusy(true)
-        DispatchQueue.global(qos: .userInitiated).async {
-            work()
-            DispatchQueue.main.async { self.setBusy(false) }
-        }
     }
 
     func setBusy(_ busy: Bool) {
